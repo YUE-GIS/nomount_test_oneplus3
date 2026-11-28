@@ -28,6 +28,13 @@
 #define DCACHE_OP_REAL 0
 #endif
 
+/* 3.18: struct kiocb has no ki_flags, and IOCB_DIRECT only exists since 4.7. */
+#if LINUX_VERSION_CODE < KERNEL_VERSION(4, 7, 0)
+#define nm_iocb_direct(iocb) ((iocb)->ki_filp->f_flags & O_DIRECT)
+#else
+#define nm_iocb_direct(iocb) (((iocb)->ki_flags & IOCB_DIRECT) != 0)
+#endif
+
 #if LINUX_VERSION_CODE < KERNEL_VERSION(4, 5, 0)
 #ifndef in_compat_syscall
 #define in_compat_syscall() is_compat_task()
