@@ -120,10 +120,17 @@ static inline char *nm_xattr_full(const struct xattr_handler *_h,
 #define NM_NODE_HAS_ANCHOR  (1 << 1)
 
 /* logs */
+#ifdef CONFIG_NOMOUNT_NOPRINTK
+#define nm_debug(fmt, ...) no_printk(KERN_DEBUG "NoMount: [DEBUG] " fmt, ##__VA_ARGS__)
+#define nm_info(fmt, ...)  no_printk(KERN_INFO "NoMount: " fmt, ##__VA_ARGS__)
+#define nm_warn(fmt, ...)  no_printk(KERN_WARNING "NoMount: [WARN] " fmt, ##__VA_ARGS__)
+#define nm_err(fmt, ...)   no_printk(KERN_ERR "NoMount: [ERROR] " fmt, ##__VA_ARGS__)
+#else
 #define nm_debug(fmt, ...) printk(KERN_DEBUG "NoMount: [DEBUG] " fmt, ##__VA_ARGS__)
 #define nm_info(fmt, ...) printk(KERN_INFO "NoMount: " fmt, ##__VA_ARGS__)
 #define nm_warn(fmt, ...) printk(KERN_WARNING "NoMount: [WARN] " fmt, ##__VA_ARGS__)
 #define nm_err(fmt, ...)  printk(KERN_ERR "NoMount: [ERROR] " fmt, ##__VA_ARGS__)
+#endif
 
 #define NM_NODE_HT_BITS 10
 static struct nm_uid_array __rcu *nm_uids = NULL;

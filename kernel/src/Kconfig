@@ -7,3 +7,10 @@ config NOMOUNT
 	help
 	  NoMount allows path redirection and virtual file injection
 	  without mounting filesystems. Useful for systemless modifications.
+
+config NOMOUNT_NOPRINTK
+	bool "Silence NoMount kernel logs"
+	depends on NOMOUNT
+	default n
+	help
+	  Disable all NoMount printk/dmesg log output for quieter builds.
