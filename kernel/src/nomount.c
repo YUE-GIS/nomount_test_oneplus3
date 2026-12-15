@@ -721,7 +721,7 @@ static inline const struct inode_operations *nm_get_real_iop(struct inode *dir)
 
 static int nm_hijacked_rename(IDMAP_ARG struct inode *old_dir, struct dentry *old_dentry,
                                struct inode *new_dir, struct dentry *new_dentry
-#if LINUX_VERSION_CODE >= KERNEL_VERSION(4, 5, 0)
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(4, 9, 0)
                                , unsigned int flags
 #endif
 )
@@ -736,7 +736,7 @@ static int nm_hijacked_rename(IDMAP_ARG struct inode *old_dir, struct dentry *ol
     orig_iop = nm_get_real_iop(old_dir);
     if (orig_iop && orig_iop->rename)
         return orig_iop->rename(IDMAP_CALL old_dir, old_dentry, new_dir, new_dentry
-#if LINUX_VERSION_CODE >= KERNEL_VERSION(4, 5, 0)
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(4, 9, 0)
                                      , flags
 #endif
         );
@@ -1072,9 +1072,10 @@ static const char *nm_get_link(struct dentry *dentry, struct inode *inode, struc
 
 #if LINUX_VERSION_CODE < KERNEL_VERSION(4, 5, 0)
 /*
- * Linux 3.18 has no ->get_link(); symlinks are read via ->readlink().
- * Forward to the backing inode's own readlink so a redirected symlink
- * reports the real target instead of failing with -EINVAL.
+ * Linux < 4.5 has no ->get_link(); symlinks use ->readlink() plus
+ * ->follow_link()/->put_link() for VFS path traversal. Without ->follow_link(),
+ * Linux 3.18's fs/namei.c:follow_link() dereferences a NULL function pointer
+ * whenever a redirected symlink is traversed (open/stat/execve).
  */
 static int nm_readlink(struct dentry *dentry, char __user *buffer, int buflen)
 {
@@ -1092,6 +1093,87 @@ static int nm_readlink(struct dentry *dentry, char __user *buffer, int buflen)
         return -EINVAL;
 
     return real_inode->i_op->readlink(info->r_path.dentry, buffer, buflen);
+}
+#endif
+
+#if LINUX_VERSION_CODE < KERNEL_VERSION(4, 2, 0)
+static void *nm_follow_link(struct dentry *dentry, struct nameidata *nd)
+{
+    struct inode *inode = d_inode(dentry);
+    struct nm_inode_info *info;
+    struct inode *real_inode;
+
+    if (unlikely(!inode)) return ERR_PTR(-EINVAL);
+
+    info = inode->i_private;
+    if (unlikely(!info || !info->r_path.dentry)) return ERR_PTR(-ECHILD);
+
+    real_inode = d_inode(info->r_path.dentry);
+    if (!real_inode || !real_inode->i_op || !real_inode->i_op->follow_link)
+        return ERR_PTR(-EINVAL);
+
+    return real_inode->i_op->follow_link(info->r_path.dentry, nd);
+}
+
+static void nm_put_link(struct dentry *dentry, struct nameidata *nd, void *cookie)
+{
+    struct inode *inode = d_inode(dentry);
+    struct nm_inode_info *info;
+    struct inode *real_inode;
+
+    if (unlikely(!inode)) return;
+
+    info = inode->i_private;
+    if (unlikely(!info || !info->r_path.dentry)) return;
+
+    real_inode = d_inode(info->r_path.dentry);
+    if (real_inode && real_inode->i_op && real_inode->i_op->put_link)
+        real_inode->i_op->put_link(info->r_path.dentry, nd, cookie);
+}
+#endif
+
+#if LINUX_VERSION_CODE < KERNEL_VERSION(4, 9, 0)
+/*
+ * Linux < 4.9 dispatches VFS & SELinux xattr lookups through inode->i_op->getxattr/
+ * setxattr/removexattr rather than calling sb->s_xattr[] directly.
+ */
+static ssize_t nm_getxattr(struct dentry *dentry, const char *name, void *value, size_t size)
+{
+    struct inode *v_inode = d_backing_inode(dentry);
+    struct nm_inode_info *info = v_inode ? v_inode->i_private : NULL;
+    struct inode *r_inode;
+
+    if (unlikely(!info || !info->r_path.dentry)) return -ENODATA;
+    r_inode = d_backing_inode(info->r_path.dentry);
+    if (!r_inode || !r_inode->i_op || !r_inode->i_op->getxattr) return -EOPNOTSUPP;
+    return r_inode->i_op->getxattr(info->r_path.dentry, name, value, size);
+}
+
+static int nm_setxattr(struct dentry *dentry, const char *name, const void *value,
+                       size_t size, int flags)
+{
+    struct inode *v_inode = d_backing_inode(dentry);
+    struct nm_inode_info *info = v_inode ? v_inode->i_private : NULL;
+    struct inode *r_inode;
+
+    if (unlikely(!info || !info->r_path.dentry)) return -ENODATA;
+    r_inode = d_backing_inode(info->r_path.dentry);
+    if (!r_inode || !r_inode->i_op || !r_inode->i_op->setxattr) return -EOPNOTSUPP;
+    if (sb_rdonly(r_inode->i_sb)) return -EROFS;
+    return r_inode->i_op->setxattr(info->r_path.dentry, name, value, size, flags);
+}
+
+static int nm_removexattr(struct dentry *dentry, const char *name)
+{
+    struct inode *v_inode = d_backing_inode(dentry);
+    struct nm_inode_info *info = v_inode ? v_inode->i_private : NULL;
+    struct inode *r_inode;
+
+    if (unlikely(!info || !info->r_path.dentry)) return -ENODATA;
+    r_inode = d_backing_inode(info->r_path.dentry);
+    if (!r_inode || !r_inode->i_op || !r_inode->i_op->removexattr) return -EOPNOTSUPP;
+    if (sb_rdonly(r_inode->i_sb)) return -EROFS;
+    return r_inode->i_op->removexattr(info->r_path.dentry, name);
 }
 #endif
 
@@ -1304,10 +1386,19 @@ static const struct inode_operations nm_file_iops = {
     .getattr = nm_getattr,
     .setattr = nm_setattr,
     .listxattr = nm_listxattr,
+#if LINUX_VERSION_CODE < KERNEL_VERSION(4, 9, 0)
+    .getxattr = nm_getxattr,
+    .setxattr = nm_setxattr,
+    .removexattr = nm_removexattr,
+#endif
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(4, 5, 0)
     .get_link = nm_get_link,
 #else
     .readlink = nm_readlink,
+#if LINUX_VERSION_CODE < KERNEL_VERSION(4, 2, 0)
+    .follow_link = nm_follow_link,
+    .put_link = nm_put_link,
+#endif
 #endif
 };
 
@@ -1330,6 +1421,11 @@ static const struct inode_operations nm_dir_iops = {
     .getattr = nm_getattr,
     .setattr = nm_setattr,
     .listxattr = nm_listxattr,
+#if LINUX_VERSION_CODE < KERNEL_VERSION(4, 9, 0)
+    .getxattr = nm_getxattr,
+    .setxattr = nm_setxattr,
+    .removexattr = nm_removexattr,
+#endif
 };
 
 /* --- Hijacking Management --- */
@@ -1433,7 +1529,10 @@ static inline int nm_hijack_dir_ops(struct nm_node *node, struct inode *inode)
         }
         return -EBUSY;
     }
-    bool iterate = fop && (fop->iterate
+    bool iterate = fop && (false
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(4, 7, 0)
+        || fop->iterate_shared
+#endif
 #if LINUX_VERSION_CODE < KERNEL_VERSION(6, 6, 0)
         || fop->iterate
 #endif

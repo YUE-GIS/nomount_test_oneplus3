@@ -22,13 +22,21 @@
 
 
 /* ===== Linux 3.18 compatibility (oneplus3 auto-patch, replayed onto v2.3.0) ===== */
-#include <linux/aio.h>
-#include <linux/uio.h>
-#include <asm/compat.h>
-
 /* 3.18 has no DCACHE_OP_REAL. */
 #ifndef DCACHE_OP_REAL
 #define DCACHE_OP_REAL 0
+#endif
+
+/* Linux 4.13 introduced file_write_and_wait_range(); older kernels only have
+ * filemap_write_and_wait_range(file->f_mapping, start, end). */
+#if LINUX_VERSION_CODE < KERNEL_VERSION(4, 13, 0)
+static inline int nm_compat_file_write_and_wait_range(
+        struct file *file, loff_t start, loff_t end)
+{
+    return filemap_write_and_wait_range(file->f_mapping, start, end);
+}
+#define file_write_and_wait_range(f, s, e) \
+        nm_compat_file_write_and_wait_range((f), (s), (e))
 #endif
 
 /* 3.18: struct kiocb has no ki_flags, and IOCB_DIRECT only exists since 4.7. */
@@ -39,14 +47,37 @@
 #endif
 
 #if LINUX_VERSION_CODE < KERNEL_VERSION(4, 5, 0)
+#include <linux/aio.h>
+#include <linux/uio.h>
+#include <asm/compat.h>
 #ifndef in_compat_syscall
 #define in_compat_syscall() is_compat_task()
 #endif
 #ifndef BPF_FS_MAGIC
 #define BPF_FS_MAGIC 0xCAFE4A11
 #endif
+/* Defined before the 3-arg full_name_hash macro below so it calls the native
+ * 2-arg 3.18 full_name_hash, and takes base->d_inode->i_mutex on cache miss
+ * just like Linux 4.5+ lookup_one_len_unlocked(). */
+static inline struct dentry *nm_compat_lookup_one_len_unlocked(
+        const char *name, struct dentry *base, int len)
+{
+    struct dentry *d;
+    struct qstr this = QSTR_INIT(name, len);
+    if (!(base->d_flags & DCACHE_OP_HASH)) {
+        this.hash = full_name_hash((const unsigned char *)name, (unsigned int)len);
+        d = d_lookup(base, &this);
+        if (d)
+            return d;
+    }
+    mutex_lock(&base->d_inode->i_mutex);
+    d = lookup_one_len(name, base, len);
+    mutex_unlock(&base->d_inode->i_mutex);
+    return d;
+}
 #ifndef lookup_one_len_unlocked
-#define lookup_one_len_unlocked(n, p, l) lookup_one_len(n, p, l)
+#define lookup_one_len_unlocked(n, p, l) \
+        nm_compat_lookup_one_len_unlocked((n), (p), (l))
 #endif
 #define inode_lock(i)   mutex_lock(&(i)->i_mutex)
 #define inode_unlock(i) mutex_unlock(&(i)->i_mutex)
@@ -442,10 +473,12 @@ static inline void nm_sync_inode_times(struct inode *v_inode, struct inode *r_in
 
 static inline int nm_call_iterate(struct file *file, struct dir_context *ctx, const struct file_operations *fop)
 {
-    if (fop->iterate)
-        return fop->iterate(file, ctx);
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(4, 7, 0)
+    if (fop->iterate_shared)
+        return fop->iterate_shared(file, ctx);
+#endif
 #if LINUX_VERSION_CODE < KERNEL_VERSION(6, 6, 0)
-    else if (fop->iterate)
+    if (fop->iterate)
         return fop->iterate(file, ctx);
 #endif
     return -ENOTDIR;
@@ -468,8 +501,10 @@ static inline struct nm_dir_ops *nm_get_nm_iop(const struct inode_operations *io
 
 static inline struct nm_dir_ops *nm_get_nm_fop(const struct file_operations *fop) {
     if (unlikely(!fop)) return NULL;
-    if (fop->iterate == nm_hijacked_iterate_dir)
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(4, 7, 0)
+    if (fop->iterate_shared == nm_hijacked_iterate_dir)
         return container_of(fop, struct nm_dir_ops, fake_fop);
+#endif
 #if LINUX_VERSION_CODE < KERNEL_VERSION(6, 6, 0)
     if (fop->iterate == nm_hijacked_iterate_dir)
         return container_of(fop, struct nm_dir_ops, fake_fop);
