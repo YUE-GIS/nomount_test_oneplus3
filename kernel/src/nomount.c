@@ -159,7 +159,9 @@ static void nm_init_prealloc_inode(struct inode *inode, struct nm_inode_info *in
         inode->i_uid = r_inode->i_uid;
         inode->i_gid = r_inode->i_gid;
         inode->i_rdev = r_inode->i_rdev;
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(4, 5, 0)
         if (S_ISLNK(r_inode->i_mode)) inode->i_link = r_inode->i_link;
+#endif
         set_nlink(inode, S_ISDIR(r_inode->i_mode) ? 2 : 1);
         nm_sync_inode_times(inode, r_inode);
         inode->i_mapping = r_inode->i_mapping;

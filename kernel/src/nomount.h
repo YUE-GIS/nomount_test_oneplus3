@@ -29,9 +29,11 @@
 #define DCACHE_OP_REAL 0
 #endif
 
-/* Linux 4.3 introduced DEFINE_STATIC_KEY_FALSE / static_branch_*(). */
+/* Linux 4.3 introduced DEFINE_STATIC_KEY_FALSE / static_branch_*().
+ * Zero-initialized struct static_key matches STATIC_KEY_INIT_FALSE without
+ * using the compound literal that GCC 4.9 -std=gnu11 rejects at file scope. */
 #if LINUX_VERSION_CODE < KERNEL_VERSION(4, 3, 0)
-#define DEFINE_STATIC_KEY_FALSE(name) struct static_key name = STATIC_KEY_INIT_FALSE
+#define DEFINE_STATIC_KEY_FALSE(name) struct static_key name
 #define static_branch_unlikely(x)     static_key_false(x)
 #define static_branch_enable(x)       static_key_slow_inc(x)
 #define static_branch_disable(x)      static_key_slow_dec(x)
