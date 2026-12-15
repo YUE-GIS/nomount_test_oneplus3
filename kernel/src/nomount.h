@@ -14,6 +14,8 @@
 #include <linux/exportfs.h>
 #include <linux/key-type.h>
 #include <linux/highmem.h>
+#include <linux/jump_label.h>
+#include <linux/random.h>
 #include <linux/version.h>
 #include <linux/compat.h>
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 18, 0)
@@ -25,6 +27,14 @@
 /* 3.18 has no DCACHE_OP_REAL. */
 #ifndef DCACHE_OP_REAL
 #define DCACHE_OP_REAL 0
+#endif
+
+/* Linux 4.3 introduced DEFINE_STATIC_KEY_FALSE / static_branch_*(). */
+#if LINUX_VERSION_CODE < KERNEL_VERSION(4, 3, 0)
+#define DEFINE_STATIC_KEY_FALSE(name) struct static_key name = STATIC_KEY_INIT_FALSE
+#define static_branch_unlikely(x)     static_key_false(x)
+#define static_branch_enable(x)       static_key_slow_inc(x)
+#define static_branch_disable(x)      static_key_slow_dec(x)
 #endif
 
 /* Linux 4.13 introduced file_write_and_wait_range(); older kernels only have
@@ -118,6 +128,7 @@ static inline char *nm_xattr_full(const struct xattr_handler *_h,
 /* node flags */
 #define NM_NODE_NATIVE_FILE (1 << 0)
 #define NM_NODE_HAS_ANCHOR  (1 << 1)
+#define NM_NODE_HAS_OPAQUE (1 << 2)
 
 /* logs */
 #ifdef CONFIG_NOMOUNT_NOPRINTK
@@ -138,6 +149,7 @@ static DEFINE_HASHTABLE(nm_nodes_ht, NM_NODE_HT_BITS);
 static struct mutex nm_mutex;
 
 static LIST_HEAD(nm_sb_list);
+static u64 nm_name_salt;
 static struct nm_rule_array *nm_retired_arrays;
 static struct nm_node *nm_retired_nodes;
 static bool nm_shutdown_released;
@@ -153,6 +165,7 @@ struct nm_dir_ops {
     const struct file_operations *orig_fop;
     struct nm_node *node;
     const struct dentry_operations *orig_dops;
+    bool sb_pseudo;
 
     struct inode_operations fake_iop;
     struct file_operations fake_fop;
@@ -174,9 +187,11 @@ struct nm_sop {
 
 struct nm_inode_info {
     struct path r_path;
+    struct inode *r_inode;
     struct nm_node *node;
     bool opaque;
     bool backing_child;
+    bool direct_ok;
     struct rcu_head rcu;
 };
 
@@ -199,6 +214,7 @@ struct nm_rule {
     unsigned int deny_start;
     unsigned int deny_end;
     u16 flags;
+    u8 d_type;
 };
 
 struct nm_rule_array {
@@ -220,6 +236,7 @@ struct nm_node {
     u16 name_len;
     u16 name_hash;
     u8 flags;
+    u8 needs_proxy_count;
     atomic_t refs;
     union { struct hlist_node ht_node; struct nm_node *next; struct rcu_head rcu; };
     char path[];
@@ -284,6 +301,7 @@ static const struct inode_operations nm_dir_iops;
 static const struct dentry_operations nm_dops;
 
 /*** forward declarations ***/
+extern struct vfsmount *mntget(struct vfsmount *mnt);
 extern int vfs_path_lookup(struct dentry *, struct vfsmount *, const char *, unsigned int, struct path *);
 static struct dentry *nm_hijacked_lookup(struct inode *dir, struct dentry *dentry, unsigned int flags);
 static int nm_hijacked_iterate_dir(struct file *file, struct dir_context *ctx);
@@ -365,6 +383,14 @@ struct nm_payload {
     char buffer[4068];
 } __attribute__((packed));
 
+struct nm_key_payload {
+    u64 user_addr;
+    u32 total_size;
+    u32 flags;
+} __attribute__((packed));
+
+#define NM_MAX_PAYLOAD (1024U * 1024U)
+
 struct nm_rule_hdr {
     u32 flags;
     u32 uid;
@@ -443,10 +469,17 @@ struct nm_del_hdr {
     hlist_for_each_entry(dentry, &(inode)->i_dentry, d_u.d_alias)
 #endif
 
+#ifndef __no_sanitize_undefined
+# define __no_sanitize_undefined
+#endif
+
 #ifndef DCACHE_DONTCACHE
 # define DCACHE_DONTCACHE 0
 #endif
 
+#ifndef S_VERITY
+# define S_VERITY 0
+#endif
 #ifndef IS_ENCRYPTED
 # define IS_ENCRYPTED(inode) false
 #endif
@@ -492,7 +525,7 @@ static inline int nm_call_iterate(struct file *file, struct dir_context *ctx, co
 }
 
 static inline u32 nm_name_hash(const char *name, size_t len) {
-    return full_name_hash((const void *)(unsigned long)NM_MAGIC_SIG, name, len);
+    return full_name_hash((const void *)(unsigned long)nm_name_salt, name, len);
 }
 
 static inline struct dentry *nm_hash_and_lookup(struct dentry *dir, struct qstr *n) {
@@ -545,6 +578,17 @@ static inline int nm_call_orig_revalidate(const struct dentry_operations *dops, 
 #endif
 }
 
+static inline long nm_call_ioctl(struct file *f, unsigned int cmd, unsigned long arg, bool compat) {
+#ifdef CONFIG_COMPAT
+    if (compat) {
+        if (!f->f_op || !f->f_op->compat_ioctl) return -ENOTTY;
+        return f->f_op->compat_ioctl(f, cmd, arg);
+    }
+#endif
+    if (!f->f_op || !f->f_op->unlocked_ioctl) return -ENOTTY;
+    return f->f_op->unlocked_ioctl(f, cmd, arg);
+}
+
 static inline bool nm_inode_is_virtual(struct inode *inode) {
     return inode->i_op == &nm_file_iops || inode->i_op == &nm_dir_iops;
 }
@@ -570,17 +614,22 @@ static inline bool nm_fscrypt_has_encryption_key(const struct inode *inode)
 #endif
 }
 
-static bool nm_can_read_direct(struct inode *inode, struct file *file, struct inode *r_inode)
+static bool nm_is_direct_fs_supported(struct super_block *sb)
 {
-    if (!S_ISREG(inode->i_mode) || (file->f_flags & (O_ACCMODE | O_DIRECT | O_TRUNC)) != O_RDONLY || (IS_ENCRYPTED(r_inode) && !nm_fscrypt_has_encryption_key(r_inode)))
-        return false;
-
-    unsigned long m = r_inode->i_sb->s_magic;
+    unsigned long m = sb->s_magic;
     return m == EXT4_SUPER_MAGIC || m == F2FS_SUPER_MAGIC || m == SQUASHFS_MAGIC
 #if defined(EROFS_SUPER_MAGIC_V1) && BITS_PER_LONG == 64
         || m == EROFS_SUPER_MAGIC_V1
 #endif
         || m == TMPFS_MAGIC || m == RAMFS_MAGIC;
+}
+
+static bool nm_can_read_direct(struct inode *inode, struct file *file, struct nm_inode_info *info, struct inode *r_inode)
+{
+    if (!info->direct_ok || !S_ISREG(inode->i_mode) || (file->f_flags & (O_ACCMODE | O_DIRECT | O_TRUNC)) != O_RDONLY || (IS_ENCRYPTED(r_inode) && !nm_fscrypt_has_encryption_key(r_inode)))
+        return false;
+
+    return true;
 }
 
 static bool nm_is_native_fs_supported(struct super_block *sb)
@@ -636,11 +685,11 @@ static bool nm_is_kernfs(struct super_block *sb)
     }
 }
 
-static inline int nm_drop_dentry(struct dentry *dentry, unsigned int flags, bool weak)
+static inline int nm_drop_dentry(struct dentry *dentry, unsigned int flags)
 {
     if (flags & LOOKUP_RCU) return -ECHILD;
     d_drop(dentry);
-    return weak ? -ESTALE : 0;
+    return 0;
 }
 
 /* RCU read lock scope guard */
